@@ -1,7 +1,8 @@
 import {
   searchStocks,
   buyStockService,
-  getStockByScrip
+  getStockByScrip,
+  checkTradeEligibilityService
 } from "../services/stocks.service.js";
 import { sendTradeConfirmationEmail } from "../services/email.service.js";
 
@@ -233,6 +234,45 @@ export const sellStockController = async (req, res) => {
     return res.status(500).json({
       status: "FAILED",
       message: "Internal server error"
+    });
+  }
+};
+
+// 🔍 PRE-FLIGHT TRADE CHECK (Market open + Sell holdings)
+export const checkTradeEligibilityController = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { action = "BUY", Exch, ExchType = "C", ScripCode } = req.body || {};
+
+    if (!Exch) {
+      return res.status(400).json({
+        success: false,
+        message: "Missing required Exch parameter",
+      });
+    }
+
+    if (String(action).toUpperCase() === "SELL" && !ScripCode) {
+      return res.status(400).json({
+        success: false,
+        message: "Missing required ScripCode for SELL check",
+      });
+    }
+
+    const result = await checkTradeEligibilityService({
+      userId,
+      payload: { action, Exch, ExchType, ScripCode },
+    });
+
+    return res.status(result.statusCode).json({
+      success: result.success,
+      data: result.data,
+    });
+  } catch (error) {
+    console.error("TRADE CHECK CONTROLLER ERROR:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
     });
   }
 };

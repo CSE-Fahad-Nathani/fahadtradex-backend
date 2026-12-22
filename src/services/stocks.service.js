@@ -634,3 +634,77 @@ export const sellStockService = async ({ userId, payload }) => {
     };
   }
 };
+
+// 🔍 PRE-FLIGHT TRADE ELIGIBILITY CHECK (Market status + Holdings for SELL)
+export const checkTradeEligibilityService = async ({ userId, payload }) => {
+  const { action = "BUY", Exch, ExchType = "C", ScripCode } = payload || {};
+  const normalizedAction = String(action).toUpperCase() === "SELL" ? "SELL" : "BUY";
+  const isMCX = Exch === "M";
+
+  const marketOpen = await isMarketOpen(Exch);
+  const marketMessage = marketOpen ? null : "Market is currently closed";
+
+  if (normalizedAction === "BUY") {
+    return {
+      statusCode: 200,
+      success: true,
+      data: {
+        action: "BUY",
+        marketOpen,
+        marketMessage,
+        ownsStock: null,
+        availableQty: null,
+        lots: null,
+        totalQty: null,
+        avgPrice: null,
+        canTrade: marketOpen,
+        reason: marketMessage,
+      },
+    };
+  }
+
+  // SELL: also check user holdings in portfolioMaster
+  let ownsStock = false;
+  let availableQty = 0;
+  let lots = 0;
+  let totalQty = 0;
+  let avgPrice = 0;
+
+  if (userId && ScripCode && Exch) {
+    const portfolioId = `${userId}_${ScripCode}_${Exch}_${ExchType}`;
+    const portfolioDoc = await firestore
+      .collection("portfolioMaster")
+      .doc(portfolioId)
+      .get();
+
+    if (portfolioDoc.exists) {
+      const portfolio = portfolioDoc.data() || {};
+      lots = Number(portfolio.lots || 0);
+      totalQty = Number(portfolio.totalQty || portfolio.quantity || 0);
+      avgPrice = Number(portfolio.avgPrice || 0);
+      availableQty = isMCX ? (lots || totalQty) : (totalQty || lots);
+      ownsStock = availableQty > 0;
+    }
+  }
+
+  const holdingMessage = ownsStock ? null : "You do not own this stock";
+  const canTrade = marketOpen && ownsStock;
+  const reason = !marketOpen ? marketMessage : holdingMessage;
+
+  return {
+    statusCode: 200,
+    success: true,
+    data: {
+      action: "SELL",
+      marketOpen,
+      marketMessage,
+      ownsStock,
+      availableQty,
+      lots,
+      totalQty,
+      avgPrice,
+      canTrade,
+      reason,
+    },
+  };
+};

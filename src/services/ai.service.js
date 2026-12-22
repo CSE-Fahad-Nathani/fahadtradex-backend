@@ -79,9 +79,34 @@ const formatCandlesForPrompt = (candles = [], timeframe = "60m") => {
   parsed.forEach((c) => {
     dailyMap.set(c.date, c);
   });
-  const dailyRows = Array.from(dailyMap.values())
+  const allDaily = Array.from(dailyMap.values());
+  const dailyRows = allDaily
     .slice(-15)
     .map((c) => `${c.date}: close ${c.close}, volume ${c.volume ?? "N/A"}`);
+
+  // Multi-horizon returns using daily closes
+  const pctSince = (daysBack) => {
+    if (allDaily.length <= daysBack) return "N/A";
+    const oldClose = allDaily[allDaily.length - 1 - daysBack]?.close;
+    const latestClose = allDaily[allDaily.length - 1]?.close;
+    if (!oldClose || !Number.isFinite(oldClose) || !Number.isFinite(latestClose)) return "N/A";
+    return `${(((latestClose - oldClose) / oldClose) * 100).toFixed(2)}%`;
+  };
+
+  // Monthly close checkpoints across the period
+  const monthlyMap = new Map();
+  allDaily.forEach((c) => {
+    monthlyMap.set(c.date.slice(0, 7), c);
+  });
+  const monthlyRows = Array.from(monthlyMap.entries())
+    .slice(-12)
+    .map(([month, c]) => `${month}: close ${c.close}`);
+
+  const latestVolume = parsed[parsed.length - 1]?.volume;
+  const volumeRatio =
+    latestVolume && typeof avgVolume === "number" && avgVolume > 0
+      ? `${(latestVolume / avgVolume).toFixed(2)}x avg`
+      : "N/A";
 
   const recentRows = parsed
     .slice(-12)
@@ -94,8 +119,12 @@ Period high: ${periodHigh}
 Period low: ${periodLow}
 First close: ${firstClose}
 Last close: ${lastClose}
-Period change %: ${periodChangePct}
-Average volume: ${avgVolume}
+Period change %: ${periodChangePct}%
+Returns: 5D ${pctSince(5)} | 1M ${pctSince(21)} | 3M ${pctSince(63)} | 6M ${pctSince(126)}
+Average volume: ${avgVolume} (Latest candle volume: ${volumeRatio})
+
+Monthly close trend (${monthlyRows.length} months):
+${monthlyRows.join(" | ")}
 
 Daily summary (most recent ${dailyRows.length} trading days):
 ${dailyRows.join("\n")}
@@ -110,6 +139,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const SHORT_TERM_OPTIONS = ["STRONG BUY", "BUY", "HOLD", "AVOID", "SELL"];
 const LONG_TERM_OPTIONS = ["STRONG BUY", "BUY", "HOLD", "SELL"];
 const CONFIDENCE_OPTIONS = ["VERY LOW", "LOW", "MEDIUM", "HIGH", "VERY HIGH"];
+const BUYING_OPTIONS = ["STRONG BUY", "BUY", "WAIT", "AVOID"];
+const SELLING_OPTIONS = ["HOLD", "PARTIAL SELL", "SELL", "STRONG SELL"];
 
 const normalizeChoice = (value, allowed) => {
   if (value == null) return allowed.includes("HOLD") ? "HOLD" : allowed[0];
@@ -142,13 +173,91 @@ const normalizeChoice = (value, allowed) => {
 const sanitizeAIAnalysis = (parsed) => {
   if (!parsed || typeof parsed !== "object" || parsed.error) return parsed;
 
+  const buyingRaw = parsed.buying && typeof parsed.buying === "object" ? parsed.buying : {};
+  const sellingRaw = parsed.selling && typeof parsed.selling === "object" ? parsed.selling : {};
+
+  const buyingReason =
+    typeof buyingRaw.reason === "string" && buyingRaw.reason.trim()
+      ? buyingRaw.reason.trim()
+      : typeof parsed.reason === "string"
+      ? parsed.reason.trim()
+      : "";
+
+  const sellingReason =
+    typeof sellingRaw.reason === "string" && sellingRaw.reason.trim()
+      ? sellingRaw.reason.trim()
+      : typeof parsed.reason === "string"
+      ? parsed.reason.trim()
+      : "";
+
   return {
     ...parsed,
-    short_term: normalizeChoice(parsed.short_term, SHORT_TERM_OPTIONS),
-    long_term: normalizeChoice(parsed.long_term, LONG_TERM_OPTIONS),
-    confidence: normalizeChoice(parsed.confidence, CONFIDENCE_OPTIONS),
-    reason: typeof parsed.reason === "string" ? parsed.reason.trim() : parsed.reason,
+    buying: {
+      signal: normalizeChoice(buyingRaw.signal ?? buyingRaw.short_term ?? parsed.short_term, BUYING_OPTIONS),
+      short_term: normalizeChoice(buyingRaw.short_term ?? buyingRaw.signal ?? parsed.short_term, BUYING_OPTIONS),
+      long_term: normalizeChoice(buyingRaw.long_term ?? buyingRaw.signal ?? parsed.long_term, BUYING_OPTIONS),
+      confidence: normalizeChoice(buyingRaw.confidence ?? parsed.confidence, CONFIDENCE_OPTIONS),
+      reason: buyingReason,
+    },
+    selling: {
+      signal: normalizeChoice(sellingRaw.signal ?? sellingRaw.short_term ?? parsed.short_term, SELLING_OPTIONS),
+      short_term: normalizeChoice(sellingRaw.short_term ?? sellingRaw.signal ?? parsed.short_term, SELLING_OPTIONS),
+      long_term: normalizeChoice(sellingRaw.long_term ?? sellingRaw.signal ?? parsed.long_term, SELLING_OPTIONS),
+      confidence: normalizeChoice(sellingRaw.confidence ?? parsed.confidence, CONFIDENCE_OPTIONS),
+      reason: sellingReason,
+    },
+    short_term: normalizeChoice(parsed.short_term ?? buyingRaw.short_term, SHORT_TERM_OPTIONS),
+    long_term: normalizeChoice(parsed.long_term ?? buyingRaw.long_term, LONG_TERM_OPTIONS),
+    confidence: normalizeChoice(parsed.confidence ?? buyingRaw.confidence, CONFIDENCE_OPTIONS),
+    reason:
+      typeof parsed.reason === "string" && parsed.reason.trim()
+        ? parsed.reason.trim()
+        : `${buyingReason} ${sellingReason}`.trim(),
   };
+};
+
+const parseAIResponse = (raw = "") => {
+  const cleaned = String(raw)
+    .replace(/```json|```/gi, "")
+    .trim();
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  const jsonStr =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+
+  try {
+    return sanitizeAIAnalysis(JSON.parse(jsonStr));
+  } catch {
+    // Repair common minor LLM slip: missing closing quote before final "}"
+    const repaired = jsonStr.replace(/([^"\\\s])\s*\}$/, '$1"}');
+    try {
+      return sanitizeAIAnalysis(JSON.parse(repaired));
+    } catch {
+      // Fallback: extract the 4 expected fields directly
+      const shortTerm = cleaned.match(/"short_term"\s*:\s*"([^"]+)"/i)?.[1];
+      const longTerm = cleaned.match(/"long_term"\s*:\s*"([^"]+)"/i)?.[1];
+      const confidence = cleaned.match(/"confidence"\s*:\s*"([^"]+)"/i)?.[1];
+      const reasonMatch = cleaned.match(/"reason"\s*:\s*"([\s\S]*?)(?:"\s*\}|\}\s*$)/i);
+      const reason = reasonMatch?.[1]?.trim();
+
+      if (shortTerm || longTerm || confidence || reason) {
+        return sanitizeAIAnalysis({
+          short_term: shortTerm,
+          long_term: longTerm,
+          confidence,
+          reason: reason || "Analysis completed based on the available market data.",
+        });
+      }
+
+      return {
+        error: "Invalid JSON from AI",
+        raw,
+      };
+    }
+  }
 };
 
 const callGroq = async (content, retries = 2) => {
@@ -157,10 +266,11 @@ const callGroq = async (content, retries = 2) => {
       const response = await axios.post(
         "https://api.groq.com/openai/v1/chat/completions",
         {
-          model: "llama-3.1-8b-instant",
+          model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
           messages: [{ role: "user", content }],
           temperature: 0.3,
-          max_tokens: 300,
+          max_completion_tokens: 1024,
+          reasoning_effort: "low",
         },
         {
           headers: {
@@ -196,20 +306,39 @@ export const getAIAnalysisService = async (payload) => {
     const dayChangePerc = pClose ? ((netChange / pClose) * 100).toFixed(2) : "N/A";
     const isMCX = snapshot.Exchange === "M" || exchange === "MCX";
 
-    const content = `
-You are a professional stock trading assistant.
+    const ltp = Number(snapshot.LastTradedPrice);
+    const week52High = Number(snapshot.AHigh);
+    const week52Low = Number(snapshot.ALow);
+    const has52W =
+      Number.isFinite(ltp) &&
+      Number.isFinite(week52High) &&
+      Number.isFinite(week52Low) &&
+      week52High > week52Low;
+    const rangePositionPct = has52W
+      ? (((ltp - week52Low) / (week52High - week52Low)) * 100).toFixed(1)
+      : "N/A";
+    const pctBelow52WHigh =
+      has52W && week52High > 0 ? (((week52High - ltp) / week52High) * 100).toFixed(1) : "N/A";
+    const pctAbove52WLow =
+      has52W && week52Low > 0 ? (((ltp - week52Low) / week52Low) * 100).toFixed(1) : "N/A";
 
-Analyze the stock using the given data.
+    const content = `
+You are a stock analysis assistant for a paper-trading learning app.
+
+Analyze the stock using the given data and give a clear, decisive educational signal.
 
 Stock Data:
 - Name: ${name}
 - Exchange: ${exchange}
 - Day Change %: ${dayChangePerc}%
+- 52-Week Range Position: ${rangePositionPct}% (0% = at 52W low, 100% = at 52W high)
+- Distance from 52W High: ${pctBelow52WHigh}% below high
+- Distance from 52W Low: ${pctAbove52WLow}% above low
 
 Market Snapshot:
 ${formatSnapshotForPrompt(snapshot)}
 
-Historical Candle Data (recent price movement):
+Historical Candle Data:
 ${formatCandlesForPrompt(candles, timeframe)}
 
 ${isMCX ? `
@@ -222,69 +351,63 @@ Important:
 - Long-term recommendations for expiring contracts should be conservative.
 ` : ""}
 
-Return STRICT JSON ONLY in this format:
+Return STRICT JSON ONLY in this structure:
 
 {
-  "short_term": "HOLD",
-  "long_term": "HOLD",
-  "confidence": "MEDIUM",
-  "reason": "Detailed beginner-friendly explanation"
+  "buying": {
+    "short_term": "<ONE allowed buying value>",
+    "long_term": "<ONE allowed buying value>",
+    "confidence": "<ONE allowed confidence value>",
+    "reason": "<2-3 simple sentences for someone thinking of BUYING this stock, ending with a clear action sentence like 'You should buy it.' or 'You should wait before buying.'>"
+  },
+  "selling": {
+    "short_term": "<ONE allowed selling value>",
+    "long_term": "<ONE allowed selling value>",
+    "confidence": "<ONE allowed confidence value>",
+    "reason": "<2-3 simple sentences for someone who ALREADY OWNS this stock, ending with a clear action sentence like 'You should hold onto it.' or 'You should sell it now.'>"
+  }
 }
 
 Field rules (CRITICAL):
-- short_term MUST be exactly ONE of these values: "STRONG BUY", "BUY", "HOLD", "AVOID", "SELL"
-- long_term MUST be exactly ONE of these values: "STRONG BUY", "BUY", "HOLD", "SELL"
-- confidence MUST be exactly ONE of these values: "VERY LOW", "LOW", "MEDIUM", "HIGH", "VERY HIGH"
+- buying.short_term and buying.long_term MUST each be exactly ONE of: "STRONG BUY", "BUY", "WAIT", "AVOID"
+- selling.short_term and selling.long_term MUST each be exactly ONE of: "HOLD", "PARTIAL SELL", "SELL", "STRONG SELL"
+- buying.confidence and selling.confidence MUST each be exactly ONE of: "VERY LOW", "LOW", "MEDIUM", "HIGH", "VERY HIGH"
 - Never return multiple options joined by "|", commas, or any other separator.
 - Never list alternatives. Pick a single final decision for each field.
 
-Analysis rules:
-- Short term = intraday / few days
-- Long term = months / investment view
-- Use the historical candle data to understand recent price movement, highs/lows, and trading activity
-- If recent candles show sharp rises or falls, mention that in your reasoning
-- If stock is near 52-week high, avoid aggressive short-term BUY
+Decision guidelines (be decisive — do NOT default to HOLD/WAIT/MEDIUM out of caution):
+- Buying perspective (for new buyers — evaluate short_term = next few days, long_term = months):
+  - STRONG BUY: Clear upward move with strong volume and room below the 52-week high, or strong recovery from near the 52-week low.
+  - BUY: Attractive discount well below the 52-week high with stabilizing price, or steady upward trend.
+  - WAIT: Price is flat/unclear or still settling after a drop — better to wait for a clearer sign.
+  - AVOID: Stock is falling sharply day after day or stretched right at its 52-week high.
+- Selling perspective (for existing holders — evaluate short_term = next few days, long_term = months):
+  - HOLD: Price is trending up or deeply discounted near the 52-week low with room to recover.
+  - PARTIAL SELL: Stock has risen well and is getting close to its 52-week high — taking some profit makes sense.
+  - SELL: Clear recent downward slide with heavy selling activity or weakening trend.
+  - STRONG SELL: Sharp, persistent collapse with accelerating losses and no sign of stabilizing.
+- Confidence (use the full scale — do NOT default to MEDIUM):
+  - VERY HIGH: Strong, unmistakable trend (1M/3M/1Y move > 20%) AND short_term and long_term point the same way with strong volume.
+  - HIGH: Clear direction in the data (e.g. near 52W low/high or >10% recent move) with full 1-year candle history supporting the call.
+  - MEDIUM: Short_term and long_term genuinely conflict (e.g. BUY vs SELL) or the stock is moving slowly in the middle of its 52-week range.
+  - LOW: Price is choppy/flat with very small moves and weak volume, making the signal uncertain.
+  - VERY LOW: Missing or very few historical candles (< 10 days of data).
 
-- The reason MUST be 3-5 complete sentences.
-- Explain the recommendation using the snapshot and historical candle data provided above.
-- Do not guess future price movements.
-- Do not claim the stock will go up or down.
-- Do not make predictions about future returns.
-- Explain what in the provided data influenced the recommendation.
-- If the available data is limited, clearly mention that.
-- Explain why the short_term recommendation was selected.
-- Explain why the long_term recommendation was selected.
-- Explain why the confidence level was selected.
-- Write as if explaining to someone completely new to stock investing.
-- Use simple everyday English.
-- Avoid technical stock market terms and jargon.
-- Do not use words like RSI, MACD, support, resistance, breakout, momentum, volatility, trendline, fundamentals, indicators, bullish, bearish, liquidity, or chart patterns.
-- Do not start directly with "Short-term:" or "Long-term:".
-- Do not use bullet points.
-- Keep the explanation between 50 and 100 words.
-
-- The explanation should sound helpful and natural, not like a checklist.
-- Focus on explaining the recommendation rather than describing the stock.
-
-- No markdown.
-- No extra text.
-- Only JSON.
+Writing rules for "buying.reason" and "selling.reason":
+- Keep each reason to 2-3 complete sentences (about 35-40 words each).
+- Keep buying advice ONLY in buying.reason and selling advice ONLY in selling.reason — do not mix them.
+- The FINAL sentence of buying.reason MUST be a clear, direct action statement for a buyer (for example: "You should purchase it now.", "You should wait before buying.", or "You should avoid buying it for now.").
+- The FINAL sentence of selling.reason MUST be a clear, direct action statement for a holder (for example: "You should hold onto it for now.", "You should sell part of your position.", or "You should sell it now.").
+- Mention key numbers from the data (like current price vs 52-week high/low, recent movement, or volume).
+- Write in simple everyday English for someone new to stock investing.
+- Do not promise or guarantee future returns.
+- Avoid technical jargon: do not use words like RSI, MACD, support, resistance, breakout, momentum, volatility, trendline, fundamentals, indicators, bullish, bearish, liquidity, or chart patterns.
+- Do not use bullet points, markdown, or extra text outside the JSON.
 `;
 
     const response = await callGroq(content);
 
-    const raw = response;
-
-    let parsed;
-    try {
-      parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
-      parsed = sanitizeAIAnalysis(parsed);
-    } catch {
-      parsed = {
-        error: "Invalid JSON from AI",
-        raw,
-      };
-    }
+    const parsed = parseAIResponse(response);
 
     return {
       statusCode: 200,
